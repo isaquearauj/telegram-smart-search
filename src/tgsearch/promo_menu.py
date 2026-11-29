@@ -39,6 +39,7 @@ DEFAULT_FILTERS = {
     "require_sealed": False,
     "require_url": True,
     "min_price": 0,
+    "aliases": [],
     "include": [],
     "exclude": [],
 }
@@ -49,6 +50,7 @@ PURE_TEXT_FILTERS = {
     "require_sealed": False,
     "require_url": False,
     "min_price": 0,
+    "aliases": [],
     "include": [],
     "exclude": [],
 }
@@ -68,6 +70,7 @@ class Alert:
 
     def filter_config(self) -> dict:
         cfg = dict(DEFAULT_FILTERS)
+        cfg["aliases"] = []
         cfg["include"] = []
         cfg["exclude"] = []
         if self.product not in {"17", "17e"}:
@@ -132,7 +135,7 @@ def keyboard(*rows):
 
 HOME = keyboard(
     (("➕ Novo alerta", "new"), ("📋 Meus alertas", "list")),
-    (("🕒 Buscar histórico", "hist"),),
+    (("🕒 Buscar histórico", "hist"), ("✨ Revisar / Otimizar", "review")),
     (("📡 Canais monitorados", "channels"),),
 )
 BACK = keyboard((("↩️ Voltar", "home"),))
@@ -195,6 +198,9 @@ def _filter_summary(alert: Alert) -> str:
         lines.append(f"• <b>Exigir 'lacrado':</b> {'Sim' if cfg['require_sealed'] else 'Não'}")
     lines.append(f"• <b>Exigir link da loja:</b> {'Sim' if cfg['require_url'] else 'Não'}")
     lines.append(f"• <b>Preço mínimo:</b> {money(min_p) if min_p > 0 else 'desativado'}")
+    als = escape(", ".join(cfg["aliases"])) if cfg["aliases"] else "nenhuma"
+    if cfg["aliases"]:
+        lines.append(f"• <b>Variações de busca:</b> {als}")
     lines.append(f"• <b>Obrigatórias:</b> {inc}")
     lines.append(f"• <b>Bloqueadas:</b> {exc}")
     return (
@@ -279,7 +285,7 @@ def details(bot: Bot, alert: Alert, message_id: int | None, status: str = "") ->
                 (action_label, f"toggle:{alert.id}:{1 - alert.paused}"),
             ),
             (("⚙️ Filtros", f"filters:{alert.id}"), ("🕒 Histórico", f"hist_pick:{alert.id}")),
-            (("↩️ Voltar", "list"),),
+            (("✨ Revisar com IA", f"review_run:{alert.id}"), ("↩️ Voltar", "list")),
         ),
         **HTML_OPTS,
     )
@@ -350,7 +356,12 @@ def _run_history_lookup(
         bot.message("ℹ️ Nenhum alerta ativo para buscar.", reply_markup=HOME, **HTML_OPTS)
         return
 
-    period_label = "últimas 24 horas" if hours <= 24 else f"últimos {hours // 24} dias"
+    period_label = {
+        24: "últimas 24 horas",
+        168: "últimos 7 dias",
+        720: "último mês",
+        4320: "últimos 6 meses",
+    }.get(hours, f"últimos {hours // 24} dias")
     channel_count = len(promo_history.read_sources(sources_file))
     count_hint = f"os {channel_count} canais" if channel_count else "os seus canais"
 
@@ -405,6 +416,7 @@ def _run_history_lookup(
         entries,
         ceiling=ceiling,
         multi_product=multi,
+        compact_summary=(hours > 168),
     )
     rows: list[tuple[tuple[str, str], ...]] = []
     if above:
@@ -420,8 +432,13 @@ def _run_history_lookup(
         )
         lowest = money(above[0].offer.price)
         rows.append(((f"🔽 Ver fora do teto (menor: {lowest})", f"hist_above:{search_id}:0"),))
-    other_hours = 168 if hours <= 24 else 24
-    other_label = "📅 Ver 7 dias" if other_hours == 168 else "🕒 Ver 24h"
+    next_map = {
+        24: (168, "📅 Ver 7 dias"),
+        168: (720, "🗓️ Ver 1 mês"),
+        720: (4320, "📆 Ver 6 meses"),
+        4320: (168, "📅 Ver 7 dias"),
+    }
+    other_hours, other_label = next_map.get(hours, (168, "📅 Ver 7 dias"))
     rows.append(((other_label, f"hist_run:{target}:{other_hours}"), ("🕒 Nova busca", "hist_new")))
     rows.append((("🏠 Menu", "home_new"),))
     nav = keyboard(*rows)
@@ -578,6 +595,7 @@ def _prompt_new_alert_confirmation(
             "ai_suggestion",
             json.dumps(
                 {
+                    "aliases": list(suggestion.aliases or []),
                     "exclude": suggestion.exclude,
                     "min_price": suggestion.min_price,
                     "tip": suggestion.tip,
@@ -586,6 +604,8 @@ def _prompt_new_alert_confirmation(
             ),
         )
         ai_lines: list[str] = []
+        if suggestion.aliases:
+            ai_lines.append(f"• <b>Variações:</b> {escape(', '.join(suggestion.aliases))}")
         if suggestion.exclude:
             ai_lines.append(f"• <b>Bloquear:</b> {escape(', '.join(suggestion.exclude))}")
         if suggestion.min_price > 0:
@@ -644,6 +664,7 @@ def _create_pending_alert(db: sqlite3.Connection, bot: Bot, message_id: int, mod
                 ai = json.loads(raw_ai)
                 filters_dict = dict(DEFAULT_FILTERS)
                 filters_dict["require_url"] = False
+                filters_dict["aliases"] = list(ai.get("aliases") or [])
                 filters_dict["exclude"] = list(ai.get("exclude") or [])
                 filters_dict["min_price"] = int(ai.get("min_price") or 0)
                 status = "Alerta criado com filtros da IA."
@@ -719,6 +740,207 @@ def _suggest_filters_for_existing(
     )
 
 
+def _send_review_picker(db: sqlite3.Connection, bot: Bot, message_id: int | None) -> None:
+    items = alerts(db)
+    if not items:
+        bot.message(
+            "<b>REVISAR / OTIMIZAR ALERTA</b>\n\n"
+            "Crie um alerta primeiro para revisar os filtros com IA.",
+            message_id=message_id,
+            reply_markup=keyboard((("➕ Novo alerta", "new"),), (("↩️ Voltar", "home"),)),
+            **HTML_OPTS,
+        )
+        return
+    rows = [((f"✨ {a.label} · {money(a.ceiling)}", f"review_run:{a.id}"),) for a in items]
+    rows.append((("↩️ Voltar", "home"),))
+    bot.message(
+        "<b>REVISAR / OTIMIZAR ALERTA</b>\n\n"
+        "Escolha um alerta para a IA auditar contra os últimos 6 meses dos seus canais:",
+        message_id=message_id,
+        reply_markup=keyboard(*rows),
+        **HTML_OPTS,
+    )
+
+
+def _run_alert_review(
+    db: sqlite3.Connection,
+    bot: Bot,
+    alert_id: int,
+    *,
+    state_path: Path | None,
+    sources_file: Path | None,
+    session: Path | None,
+) -> None:
+    from . import promo_ai, promo_history
+
+    alert = next((a for a in alerts(db) if a.id == alert_id), None)
+    if alert is None:
+        bot.message("⚠️ Alerta não encontrado.", reply_markup=HOME, **HTML_OPTS)
+        return
+
+    loading = bot.message(
+        (
+            "<b>REVISÃO DE ALERTA (IA)</b>\n\n"
+            f"📦 <b>Produto:</b> {escape(alert.label)}\n"
+            f"🎯 <b>Teto atual:</b> {money(alert.ceiling)}\n\n"
+            "<blockquote>🤖 Analisando últimos 6 meses dos seus canais e "
+            "revisando filtros com Gemini 4 Neon…</blockquote>"
+        ),
+        **HTML_OPTS,
+    )
+    mid = loading["message_id"]
+    db.commit()
+
+    audit_data: dict = {"stats": {}, "matched_samples": [], "missed_samples": []}
+    if state_path is not None:
+        try:
+            audit_data = promo_history.audit_alert_for_review(
+                state_path, alert, sources_file=sources_file, session=session
+            )
+        except Exception as exc:
+            print(f"promo_review audit warning: {exc}", file=sys.stderr, flush=True)
+
+    review = promo_ai.review_alert(
+        alert.label, alert.product, alert.ceiling, alert.filter_config(), audit_data
+    )
+    if review is None:
+        bot.message(
+            (
+                "<b>REVISÃO DE ALERTA (IA)</b>\n\n"
+                f"📦 <b>Produto:</b> {escape(alert.label)}\n\n"
+                "<blockquote>⚠️ Não consegui concluir a revisão com IA agora. "
+                "Tente novamente em instantes.</blockquote>"
+            ),
+            message_id=mid,
+            reply_markup=keyboard(
+                (("🔄 Tentar novamente", f"review_run:{alert.id}"), ("🏠 Menu", "home_new"))
+            ),
+            **HTML_OPTS,
+        )
+        return
+
+    put(
+        db,
+        f"review_proposal:{alert.id}",
+        json.dumps(
+            {
+                "aliases": review.aliases,
+                "exclude": review.exclude,
+                "include": review.include,
+                "min_price": review.min_price,
+                "suggested_ceiling": review.suggested_ceiling,
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    badge_map = {
+        "otimo": "✅ <b>Status:</b> Bem configurado",
+        "pode_melhorar": "✨ <b>Status:</b> Pode melhorar",
+        "atencao": "⚠️ <b>Status:</b> Atenção recomendada",
+    }
+    stats = audit_data.get("stats") or {}
+    lines = [
+        "<b>REVISÃO DO ALERTA (IA)</b>",
+        "",
+        f"📦 <b>Produto:</b> {escape(alert.label)}",
+        f"🎯 <b>Teto atual:</b> {money(alert.ceiling)}",
+        badge_map.get(review.status, "✨ <b>Status:</b> Revisado"),
+        "",
+    ]
+    if stats.get("total"):
+        lines.append(
+            "<b>Nos seus canais (6 meses)</b>\n"
+            "<blockquote>"
+            f"• <b>Posts analisados:</b> {stats['total']} "
+            f"({stats.get('matched', 0)} casaram · {stats.get('missed', 0)} filtrados)\n"
+            f"• <b>Preços vistos:</b> menor {stats.get('min_brl', 'N/A')} · "
+            f"mediana {stats.get('median_brl', 'N/A')} · maior {stats.get('max_brl', 'N/A')}"
+            "</blockquote>"
+        )
+    else:
+        lines.append(
+            "<b>Nos seus canais (6 meses)</b>\n"
+            "<blockquote>Nenhum post recente encontrado nos canais — revisão baseada no "
+            "mercado e nos padrões do produto.</blockquote>"
+        )
+
+    diag_lines = [escape(review.summary)]
+    if review.market_note:
+        diag_lines.append(f"<i>{escape(review.market_note)}</i>")
+    lines.append("")
+    lines.append("🤖 <b>Diagnóstico</b>\n<blockquote>" + "\n\n".join(diag_lines) + "</blockquote>")
+
+    prop_lines: list[str] = []
+    if review.aliases:
+        prop_lines.append(f"• <b>Variações de busca:</b> {escape(', '.join(review.aliases))}")
+    if review.exclude:
+        prop_lines.append(f"• <b>Bloquear:</b> {escape(', '.join(review.exclude))}")
+    if review.include:
+        prop_lines.append(f"• <b>Obrigatórias:</b> {escape(', '.join(review.include))}")
+    if review.min_price > 0:
+        prop_lines.append(f"• <b>Preço mínimo:</b> {money(review.min_price)}")
+    if review.suggested_ceiling > 0:
+        prop_lines.append(f"• <b>Teto sugerido:</b> {money(review.suggested_ceiling)}")
+    if prop_lines:
+        lines.append("")
+        lines.append(
+            "✨ <b>Otimização sugerida</b>\n<blockquote>" + "\n".join(prop_lines) + "</blockquote>"
+        )
+
+    rows: list[tuple[tuple[str, str], ...]] = [
+        (("✅ Aplicar filtros sugeridos", f"review_apply:{alert.id}:filters"),),
+    ]
+    if review.suggested_ceiling > 0:
+        rows.append(
+            (
+                (
+                    f"🎯 Aplicar filtros + teto {money(review.suggested_ceiling)}",
+                    f"review_apply:{alert.id}:all",
+                ),
+            )
+        )
+    rows.append(
+        (
+            ("📆 Histórico 6 meses", f"hist_run:{alert.id}:4320"),
+            ("✨ Revisar outro", "review_new"),
+        )
+    )
+    rows.append((("🏠 Menu", "home_new"),))
+
+    bot.message("\n".join(lines), message_id=mid, reply_markup=keyboard(*rows), **HTML_OPTS)
+
+
+def _apply_alert_review(
+    db: sqlite3.Connection, bot: Bot, alert_id: int, scope: str, message_id: int
+) -> None:
+    alert = next((a for a in alerts(db) if a.id == alert_id), None)
+    raw = get(db, f"review_proposal:{alert_id}")
+    if alert is None or not raw:
+        bot.message(
+            "ℹ️ Proposta expirada. Rode /revisar novamente.",
+            reply_markup=keyboard((("✨ Revisar", "review_new"), ("🏠 Menu", "home_new"))),
+            **HTML_OPTS,
+        )
+        return
+    prop = json.loads(raw)
+    cfg = alert.filter_config()
+    cfg["aliases"] = list(prop.get("aliases") or [])
+    cfg["exclude"] = list(prop.get("exclude") or [])
+    cfg["include"] = list(prop.get("include") or [])
+    cfg["min_price"] = int(prop.get("min_price") or 0)
+    save_filters(db, alert.id, cfg)
+
+    status = "Otimização de filtros aplicada."
+    if scope == "all" and int(prop.get("suggested_ceiling") or 0) > 0:
+        new_ceil = int(prop["suggested_ceiling"])
+        db.execute("UPDATE promo_alerts SET ceiling = ? WHERE id = ?", (new_ceil, alert.id))
+        status = f"Otimização aplicada + teto atualizado para {money(new_ceil)}."
+
+    updated = next(a for a in alerts(db) if a.id == alert.id)
+    details(bot, updated, None, status)
+
+
 def handle(
     db: sqlite3.Connection,
     bot: Bot,
@@ -767,6 +989,10 @@ def handle(
     if cmd == "/historico":
         put(db, "step", "")
         _send_history_picker(db, bot, None)
+        return
+    if cmd == "/revisar":
+        put(db, "step", "")
+        _send_review_picker(db, bot, None)
         return
     if cmd == "/canais":
         put(db, "step", "")
@@ -915,6 +1141,22 @@ def handle_action(
     elif action in {"hist", "hist_new"}:
         put(db, "step", "")
         _send_history_picker(db, bot, None if action == "hist_new" else message_id)
+    elif action in {"review", "review_new"}:
+        put(db, "step", "")
+        _send_review_picker(db, bot, None if action == "review_new" else message_id)
+    elif match := re.fullmatch(r"review_run:(\d+)", action):
+        put(db, "step", "")
+        _run_alert_review(
+            db,
+            bot,
+            int(match.group(1)),
+            state_path=state_path,
+            sources_file=sources_file,
+            session=session,
+        )
+    elif match := re.fullmatch(r"review_apply:(\d+):(filters|all)", action):
+        put(db, "step", "")
+        _apply_alert_review(db, bot, int(match.group(1)), match.group(2), message_id)
     elif action in {"channels", "channels_refresh"}:
         put(db, "step", "")
         _show_channels(
@@ -950,11 +1192,15 @@ def handle_action(
                     ("🕒 Últimas 24h", f"hist_run:{target}:24"),
                     ("📅 Últimos 7 dias", f"hist_run:{target}:168"),
                 ),
+                (
+                    ("🗓️ Último mês", f"hist_run:{target}:720"),
+                    ("📆 Últimos 6 meses", f"hist_run:{target}:4320"),
+                ),
                 (("↩️ Voltar", back_action),),
             ),
             **HTML_OPTS,
         )
-    elif match := re.fullmatch(r"hist_run:(all|\d+):(24|168)", action):
+    elif match := re.fullmatch(r"hist_run:(all|\d+):(24|168|720|4320)", action):
         put(db, "step", "")
         _run_history_lookup(
             db,
@@ -1103,6 +1349,7 @@ def run(
                             {"command": "menu", "description": "Abrir menu principal"},
                             {"command": "alertas", "description": "Meus alertas"},
                             {"command": "historico", "description": "Buscar histórico"},
+                            {"command": "revisar", "description": "Revisar e otimizar alerta"},
                             {"command": "canais", "description": "Canais monitorados"},
                         ],
                     )

@@ -358,10 +358,25 @@ def promo_store(post: Post) -> str:
     return post.store or ""
 
 
+def _terms_or_alias_profile(label: str, raw_aliases: list[str] | None = None) -> Profile:
+    aliases = [a for a in (raw_aliases or []) if isinstance(a, str) and a.strip()]
+    if not aliases:
+        return terms_profile(label.split())
+    base_q = Query(terms=label.split())
+    alias_qs = [Query(terms=al.split()) for al in aliases if al.split()]
+
+    def classify_with_aliases(text: str) -> Classification:
+        if base_q.matches(text) or any(q.matches(text) for q in alias_qs):
+            return Classification("query", "any", (), "")
+        return Classification(None, "any", (), "no_target_model")
+
+    return Profile("terms", ("query",), {"query": label}, (label,), classify_with_aliases)
+
+
 def profile_for_alert(alert: promo_menu.Alert) -> Profile:
     cfg = alert.filter_config()
     if cfg["mode"] == "broad":
-        return terms_profile(alert.label.split())
+        return _terms_or_alias_profile(alert.label, cfg.get("aliases"))
     if alert.product in PROFILE.targets:
         return PROFILE
     if alert.product in PHONE_LABELS:
@@ -390,7 +405,7 @@ def profile_for_alert(alert: promo_menu.Alert) -> Profile:
             ),
             (Decimal("250"), Decimal("5000")),
         )
-    return terms_profile(alert.label.split())
+    return _terms_or_alias_profile(alert.label, cfg.get("aliases"))
 
 
 def _extract_promo_payments(
@@ -797,6 +812,14 @@ async def _handle_job(
         elif kind == "channels":
             chans = await promo_history.fetch_channels_with_client(client, sources_file)
             promo_jobs.complete(db, job_id, {"channels": [asdict(c) for c in chans]})
+        elif kind == "audit_alert":
+            aid = int(payload.get("alert_id") or 0)
+            target = next((a for a in promo_menu.alerts(db) if a.id == aid), None)
+            if target is None:
+                promo_jobs.fail(db, job_id, "Alerta não encontrado.")
+            else:
+                audit = await promo_history.audit_alert_with_client(client, target, sources_file)
+                promo_jobs.complete(db, job_id, audit)
         else:
             promo_jobs.fail(db, job_id, f"Tipo de job desconhecido: {kind}")
     except Exception as exc:

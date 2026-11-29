@@ -650,6 +650,76 @@ class PromoBotTests(unittest.TestCase):
         self.assertEqual(payload["click"], "https://example.com/produto")
         self.assertEqual(len(payload["actions"]), 2)
 
+    def test_compact_6m_summary_aliases_and_review_apply(self):
+        from tgsearch import promo_ai
+
+        # 1. Compact summary for 30d/6m includes market stats
+        t1 = datetime(2026, 9, 10, 14, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+        e1 = promo_history.HistoryEntry(
+            offer=replace(self.offer, key='["a","amazon",[]]', store="amazon", price=100000),
+            seen_at=t1,
+            within_ceiling=True,
+            alert_ceiling=150000,
+        )
+        e2 = promo_history.HistoryEntry(
+            offer=replace(self.offer, key='["a","kabum",[]]', store="kabum", price=180000),
+            seen_at=t2,
+            within_ceiling=False,
+            alert_ceiling=150000,
+        )
+        chunks, above = promo_history.render_digest(
+            "Produto X",
+            "últimos 6 meses",
+            [e1, e2],
+            ceiling=150000,
+            compact_summary=True,
+        )
+        self.assertIn("RESUMO DE MERCADO", chunks[0])
+        self.assertIn("Menor preço:</b> R$ 1.000,00", chunks[0])
+        self.assertIn("Maior preço:</b> R$ 1.800,00", chunks[0])
+        self.assertEqual(len(above), 1)
+
+        # 2. Aliases allow matching hyphen/space variants on custom products
+        drill = promo_menu.Alert(
+            77,
+            "custom:parafusadeira tb-21px",
+            "Parafusadeira TB-21PX",
+            12000,
+            0,
+            '{"aliases": ["tb 21px", "tb21px"], "exclude": ["bateria avulsa"]}',
+        )
+        post = Message(
+            "Canal",
+            77,
+            None,
+            "Furadeira The Black Tools TB21PX 21V\nPor R$ 99,90 no Pix\nhttps://s.shopee.com.br/1",
+            link="https://t.me/c/77",
+        )
+        (offer,) = watch.promo_matches(post, "channel", [(drill, watch.profile_for_alert(drill))])
+        self.assertEqual(offer.price, 9990)
+
+        # 3. /revisar + review_run + review_apply updates filters & optional ceiling
+        rx = promo_menu.alerts(self.db)[0]
+        fake_rev = promo_ai.AlertReview(
+            status="pode_melhorar",
+            summary="Adicione variações de busca e preço mínimo.",
+            market_note="Teto dentro do mercado.",
+            aliases=["rx7600"],
+            exclude=["notebook", "pc gamer"],
+            include=[],
+            min_price=70000,
+            suggested_ceiling=165000,
+        )
+        with mock.patch.object(promo_ai, "review_alert", return_value=fake_rev):
+            promo_menu.handle_action(self.db, self.bot, f"review_run:{rx.id}", 90)
+            self.assertIn("REVISÃO DO ALERTA (IA)", self.bot.messages[-1][0])
+            promo_menu.handle_action(self.db, self.bot, f"review_apply:{rx.id}:all", 91)
+        upd = next(a for a in promo_menu.alerts(self.db) if a.id == rx.id)
+        self.assertEqual(upd.ceiling, 165000)
+        self.assertEqual(upd.filter_config()["min_price"], 70000)
+        self.assertEqual(upd.filter_config()["aliases"], ["rx7600"])
+
 
 if __name__ == "__main__":
     unittest.main()

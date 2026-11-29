@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import statistics
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -109,7 +110,12 @@ def search_queries(alert: promo_menu.Alert) -> tuple[str, ...]:
         return ("iphone 17",)
     if alert.product == "ddr5_16gb":
         return ("ddr5 16gb", "16gb ddr5", "ddr5 16 gb", "memoria ddr5")
-    return (alert.label,)
+    queries = [alert.label]
+    cfg = alert.filter_config()
+    for alias in cfg.get("aliases") or []:
+        if isinstance(alias, str) and alias.strip() and alias.strip() not in queries:
+            queries.append(alias.strip())
+    return tuple(queries[:5])
 
 
 def load_source_ids(sources_file: Path | None) -> set[int]:
@@ -252,6 +258,29 @@ def _paginate_blocks(blocks: Sequence[str]) -> list[str]:
     return messages
 
 
+def _market_summary_block(grouped: Sequence[HistoryEntry]) -> str:
+    prices = [e.offer.price for e in grouped]
+    best_e = min(grouped, key=lambda e: e.offer.price)
+    worst_p = max(prices)
+    med_p = int(round(statistics.median(prices)))
+    avg_p = int(round(sum(prices) / len(prices)))
+    best_store = promo_delivery.store_display(best_e.offer.store) or "Loja"
+    best_date = best_e.seen_at.astimezone(BRT).strftime("%d/%m")
+    under_n = sum(1 for e in grouped if e.within_ceiling)
+    above_n = len(grouped) - under_n
+    return (
+        "<b>RESUMO DE MERCADO</b>\n"
+        "<blockquote>"
+        f"🏆 <b>Menor preço:</b> {promo_delivery.money(best_e.offer.price)} "
+        f"({escape(best_store)} · {best_date})\n"
+        f"📉 <b>Mediana:</b> {promo_delivery.money(med_p)} · "
+        f"<b>Média:</b> {promo_delivery.money(avg_p)}\n"
+        f"📈 <b>Maior preço:</b> {promo_delivery.money(worst_p)}\n"
+        f"📦 <b>Ofertas únicas:</b> {len(grouped)} ({under_n} no teto · {above_n} fora)"
+        "</blockquote>"
+    )
+
+
 def render_digest(
     title: str,
     period_label: str,
@@ -259,6 +288,7 @@ def render_digest(
     *,
     ceiling: int | None = None,
     multi_product: bool = False,
+    compact_summary: bool = False,
 ) -> tuple[list[str], list[HistoryEntry]]:
     """Return (main_messages, above_ceiling_entries) for clean Option A layout."""
     grouped = group_history_entries(entries)
@@ -298,14 +328,18 @@ def render_digest(
         )
     else:
         summary_lines.append("❌ <b>FORA DO TETO</b> · 0 ofertas")
+    if compact_summary:
+        blocks.append(_market_summary_block(grouped))
+
     blocks.append("\n".join(summary_lines))
 
+    max_cards = 5 if compact_summary else MAX_UNDER_CEILING
     if under:
-        for idx, entry in enumerate(under[:MAX_UNDER_CEILING]):
+        for idx, entry in enumerate(under[:max_cards]):
             blocks.append(format_offer_card(entry, best=(idx == 0), show_title=multi_product))
-        if under_count > MAX_UNDER_CEILING:
-            extra = under_count - MAX_UNDER_CEILING
-            blocks.append(f"<i>… e mais {extra} ofertas dentro do teto.</i>")
+        if under_count > max_cards:
+            extra = under_count - max_cards
+            blocks.append(f"<i>… mostrando as {max_cards} menores (+{extra} dentro do teto).</i>")
     else:
         blocks.append(
             "<blockquote>Nenhuma oferta ficou dentro do seu teto nesse período.</blockquote>"
@@ -389,7 +423,7 @@ async def fetch_history_with_client(
 ) -> list[HistoryEntry]:
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     source_ids = load_source_ids(sources_file)
-    limit = 120 if hours <= 24 else 250
+    limit = 120 if hours <= 24 else (250 if hours <= 168 else (320 if hours <= 720 else 420))
 
     high_targets: list[tuple[promo_menu.Alert, watch.Profile]] = []
     real_ceilings: dict[str, int] = {}
@@ -495,6 +529,7 @@ def search_history(
     from . import promo_jobs
 
     resolved = resolve_sources_file(sources_file)
+    timeout = 70.0 if hours > 720 else 45.0
     delegated = promo_jobs.submit_and_wait(
         state,
         "history",
@@ -503,6 +538,7 @@ def search_history(
             "hours": hours,
             "sources_file": str(resolved) if resolved else "",
         },
+        timeout=timeout,
     )
     if delegated is not None:
         return [HistoryEntry.from_dict(item) for item in delegated.get("entries", [])]
@@ -529,3 +565,121 @@ def list_monitored_channels(
         return [ChannelEntry(**item) for item in delegated.get("channels", [])]
     with watch._scan_lock(state):
         return asyncio.run(_fetch_channels(resolved, session))
+
+
+def _broad_audit_queries(alert: promo_menu.Alert) -> tuple[str, ...]:
+    base = list(search_queries(alert))
+    # Also add distinctive model tokens (containing digits) and hyphen/space variants
+    for tok in alert.label.split():
+        clean = tok.strip("()[].,")
+        if len(clean) >= 4 and any(ch.isdigit() for ch in clean):
+            for variant in (clean, clean.replace("-", " "), clean.replace("-", "")):
+                if variant and variant not in base:
+                    base.append(variant)
+    return tuple(base[:5])
+
+
+async def audit_alert_with_client(
+    client,
+    alert: promo_menu.Alert,
+    sources_file: Path | None,
+) -> dict:
+    """Collect real matched AND rejected channel posts (last 180d) for AI alert review."""
+    since = datetime.now(timezone.utc) - timedelta(days=180)
+    source_ids = load_source_ids(sources_file)
+    queries = _broad_audit_queries(alert)
+
+    high_alert = promo_menu.Alert(
+        alert.id, alert.product, alert.label, 10**9, alert.paused, alert.filters
+    )
+    target = [(high_alert, watch.profile_for_alert(alert))]
+
+    seen_msgs: set[tuple[int, int]] = set()
+    matched_prices: list[int] = []
+    matched_samples: list[str] = []
+    missed_samples: list[str] = []
+    total = 0
+    matched_count = 0
+
+    for query in queries:
+        async for item in client.iter_messages(None, search=query, limit=140):
+            if item.date and item.date < since:
+                break
+            if getattr(item, "is_private", False):
+                continue
+            entity = await item.get_chat()
+            if entity is None:
+                continue
+            kind = chat_kind(entity)
+            if kind == "user":
+                continue
+            if source_ids and entity.id not in source_ids:
+                continue
+            uid = (entity.id, item.id)
+            if uid in seen_msgs:
+                continue
+            seen_msgs.add(uid)
+            message = to_message(entity, item)
+            if not message:
+                continue
+            total += 1
+            offers = list(watch.promo_matches(message, kind, target))
+            dt_str = (item.date or datetime.now(timezone.utc)).astimezone(BRT).strftime("%d/%m")
+            snippet = " ".join(message.text.splitlines()[:3])[:140]
+            if offers:
+                matched_count += 1
+                matched_prices.append(offers[0].price)
+                if len(matched_samples) < 8:
+                    matched_samples.append(
+                        f"[{dt_str} · {promo_delivery.money(offers[0].price)}] {snippet}"
+                    )
+            else:
+                if len(missed_samples) < 8:
+                    missed_samples.append(f"[{dt_str}] {snippet}")
+
+    stats: dict = {
+        "total": total,
+        "matched": matched_count,
+        "missed": total - matched_count,
+        "min_brl": "N/A",
+        "median_brl": "N/A",
+        "max_brl": "N/A",
+    }
+    if matched_prices:
+        stats["min_brl"] = promo_delivery.money(min(matched_prices))
+        stats["median_brl"] = promo_delivery.money(int(round(statistics.median(matched_prices))))
+        stats["max_brl"] = promo_delivery.money(max(matched_prices))
+
+    return {
+        "stats": stats,
+        "matched_samples": matched_samples,
+        "missed_samples": missed_samples,
+    }
+
+
+def audit_alert_for_review(
+    state: Path,
+    alert: promo_menu.Alert,
+    *,
+    sources_file: Path | None = None,
+    session: Path | None = None,
+) -> dict:
+    """Gather 180-day real channel evidence for an alert (via watch-live if active)."""
+    from . import promo_jobs
+
+    resolved = resolve_sources_file(sources_file)
+    delegated = promo_jobs.submit_and_wait(
+        state,
+        "audit_alert",
+        {"alert_id": alert.id, "sources_file": str(resolved) if resolved else ""},
+        timeout=55.0,
+    )
+    if delegated is not None:
+        return delegated
+
+    async def _direct() -> dict:
+        async with open_client(resolve(), session or default_session_path()) as client:
+            return await audit_alert_with_client(client, alert, resolved)
+
+    with watch._scan_lock(state):
+        return asyncio.run(_direct())
