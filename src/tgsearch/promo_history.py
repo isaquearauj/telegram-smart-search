@@ -101,16 +101,6 @@ def read_sources(sources_file: Path | None) -> list[str]:
 
 
 def search_queries(alert: promo_menu.Alert) -> tuple[str, ...]:
-    if alert.product == "rx7600":
-        return ("rx 7600", "rx7600")
-    if alert.product == "rx7600xt":
-        return ("7600 xt", "7600xt")
-    if alert.product == "17e":
-        return ("iphone 17e",)
-    if alert.product == "17":
-        return ("iphone 17",)
-    if alert.product == "ddr5_16gb":
-        return ("ddr5 16gb", "16gb ddr5", "ddr5 16 gb", "memoria ddr5")
     queries = [alert.label]
     cfg = alert.filter_config()
     for alias in cfg.get("aliases") or []:

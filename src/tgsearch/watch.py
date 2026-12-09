@@ -11,14 +11,13 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 
 try:
     import fcntl
@@ -26,39 +25,24 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
 from . import promo_delivery, promo_menu
-from .analysis import Post, _assign_method_prices, _strong_keys, build_post
+from .analysis import Post, _assign_method_prices, build_post
 from .credentials import LiveConfigError, resolve
 from .extract import parse_amount
 from .gpu import Classification
 from .models import Message
 from .payment import PricePoint
-from .profiles import Profile, gpu_profile, offer_filter, terms_profile
+from .profiles import Profile, offer_filter, terms_profile
 from .report_html import brl
 from .search import Query
 from .sources.live import chat_kind, coerce_chat, default_session_path, open_client, to_message
 from .textutil import normalize
 
-CEILING = Decimal("1700")
-PROFILE = gpu_profile(("rx7600", "rx7600xt"))
-PHONE_LABELS = {"17e": "iPhone 17e 256 GB", "17": "iPhone 17 256 GB"}
-PHONE_CEILINGS = {"17e": Decimal("3700"), "17": Decimal("4800")}
-PHONE_MODEL = re.compile(r"\biphone[ \t-]*(\d+[ \t-]*e?)(?:[ \t-]*(pro|max|plus|air|mini))?\b")
-PHONE_STORAGE = re.compile(r"\b(64|128|256|512)\s*gb\b|\b[12]\s*tb\b")
-PHONE_SEALED = re.compile(r"\blacrad[oa]s?\b")
-PHONE_CONDITION = re.compile(
+USED_CONDITION = re.compile(
     r"\b(?:usad[oa]s?|semi[ -]?nov[oa]s?|recondicionad[oa]s?|open[ -]?box|vitrine"
     r"|deslacrad[oa]s?|caixa aberta|recertificad[oa]s?|refurbished|sem lacre"
     r"|nao lacrad[oa]s?)\b"
 )
-PHONE_ACCESSORY = re.compile(
-    r"\b(?:capinha|capa|case|pelicula|suporte|carregador|powerbank|cabo\s+usb)\b"
-)
-PHONE_RESTRICTION = re.compile(
-    r"\b(?:cashback|trade[ -]?in|na troca|com troca|plano de operadora"
-    r"|plano (?:vivo|claro|tim)|retirada obrigatoria)\b"
-)
 ENDED_OFFER = re.compile(r"\b(?:esgotad[oa]s?|encerrad[oa]s?)\b")
-PAID_SHIPPING = re.compile(r"\bfrete\s*(?:de|fixo|:)?\s*r\$")
 FREIGHT = re.compile(r"\bfrete\s*(?:(?:de|fixo)\s*)?:?\s*(?:r\$\s*([\d.,]+)|(gratis)\b)")
 FREIGHT_CONDITIONAL = re.compile(
     r"\b(?:cep|ceps|regiao|regioes|selecionad\w*|acima|a partir|checkout|calcular|consulte"
@@ -87,100 +71,6 @@ EXTRA_STORE_HOSTS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def classify_phone(
-    text: str,
-    *,
-    allow_paid_shipping: bool = False,
-    require_sealed: bool = True,
-    block_used: bool = True,
-    block_restrictions: bool = True,
-) -> Classification:
-    plain = normalize(text)
-    models = {
-        re.sub(r"[ \t-]+", "", number) + variant for number, variant in PHONE_MODEL.findall(plain)
-    }
-    target_models = models.intersection(PHONE_LABELS)
-    has_other_17 = any(m.startswith("17") and m not in target_models for m in models)
-    if len(target_models) != 1 or has_other_17 or len(models) > 2:
-        return Classification(None, "phone", (), "no_target_model")
-    storage = {match.group() for match in PHONE_STORAGE.finditer(plain)}
-    restocked = allow_paid_shipping and bool(RESTOCK.search(plain))
-    if (
-        {re.sub(r"\s+", "", size) for size in storage} != {"256gb"}
-        or (require_sealed and not PHONE_SEALED.search(plain))
-        or (block_used and PHONE_CONDITION.search(plain))
-        or PHONE_ACCESSORY.search(plain)
-        or (block_restrictions and PHONE_RESTRICTION.search(plain))
-        or (not restocked and ENDED_OFFER.search(plain))
-        or (not allow_paid_shipping and PAID_SHIPPING.search(plain))
-    ):
-        return Classification(None, "phone", (), "ineligible_phone_offer")
-    return Classification(target_models.pop(), "phone", (), "")
-
-
-RAM_LABELS = {"ddr5_16gb": "Memória RAM 16GB DDR5 (1x16GB)"}
-RAM_DDR5 = re.compile(r"\bddr[ \t-]*5\b")
-RAM_DDR4 = re.compile(r"\bddr[ \t-]*4\b")
-RAM_16GB = re.compile(r"\b16\s*gb\b")
-RAM_WRONG_CAP = re.compile(
-    r"\b(?:2\s*[x×]\s*8(?:\s*gb)?|8\s*gb\s*[x×]\s*2"
-    r"|2\s*[x×]\s*16(?:\s*gb)?|16\s*gb\s*[x×]\s*2"
-    r"|(?:32|48|64|96|128)\s*gb"
-    r"|(?:de\s+)?8\s*gb\s+(?:a|ou|e)\s+16\s*gb)\b"
-)
-RAM_LAPTOP = re.compile(r"\b(?:so[ \t-]?dimm|notebook|laptop|macbook|mini[ \t-]?pc)\b")
-RAM_NOT_STICK = re.compile(
-    r"\b(?:placa\s+de\s+video|geforce|radeon|rtx\s*\d|rx\s*\d{3,4}"
-    r"|pc\s+gamer|pc\s+completo|computador\s+completo|kit\s+upgrade"
-    r"|placa[ \t-]?mae|motherboard|smartphone|celular|tablet"
-    r"|rog\s+ally|steam\s+deck|console|servidor|rdimm|ecc\s+reg)\b"
-)
-RAM_CONTEXT = re.compile(
-    r"\b(?:memoria|ram|u?dimm|dram|vengeance|fury|lancer|dominator|trident"
-    r"|ripjaws|ballistix|crucial|xpg|kingston|corsair|adata|g\.?skill"
-    r"|team\s*group|patriot|lexar|apacer|zadak|hiksemi|juhor|asgard|netac)\b"
-)
-
-
-def classify_ram_ddr5_16gb(
-    text: str,
-    *,
-    block_used: bool = True,
-) -> Classification:
-    plain = normalize(text)
-    if not RAM_DDR5.search(plain) or not RAM_16GB.search(plain) or not RAM_CONTEXT.search(plain):
-        return Classification(None, "ram", (), "no_target_model")
-    restocked = bool(RESTOCK.search(plain))
-    if (
-        RAM_DDR4.search(plain)
-        or RAM_WRONG_CAP.search(plain)
-        or RAM_LAPTOP.search(plain)
-        or RAM_NOT_STICK.search(plain)
-        or (block_used and PHONE_CONDITION.search(plain))
-        or (not restocked and ENDED_OFFER.search(plain))
-    ):
-        return Classification(None, "ram", (), "ineligible_ram_offer")
-    return Classification("ddr5_16gb", "ram", (), "")
-
-
-PHONE_PROFILE = Profile("phone", tuple(PHONE_LABELS), PHONE_LABELS, (), classify_phone)
-PROMO_PHONE_PROFILE = Profile(
-    "phone",
-    tuple(PHONE_LABELS),
-    PHONE_LABELS,
-    (),
-    lambda text: classify_phone(text, allow_paid_shipping=True, require_sealed=False),
-)
-OFFER_FILTER = offer_filter(PROFILE)
-PHONE_OFFER_FILTER = offer_filter(PHONE_PROFILE)
-CARD_METHODS = {"card_1x", "installments"}
-METHOD_LABELS = {
-    "card_1x": "cartão à vista",
-    "pix": "Pix",
-    "boleto": "boleto",
-    "upfront": "à vista, forma de pagamento não informada",
-    "unspecified": "forma de pagamento não informada",
-}
 PROMO_METHOD_LABELS = {
     "pix": "Pix",
     "boleto": "Boleto",
@@ -189,104 +79,9 @@ PROMO_METHOD_LABELS = {
     "installments": "Cartão parcelado",
     "unspecified": "Não informada",
 }
-HEADER = "ALERTAS URGENTES"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursors (chat TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 """
-
-
-@dataclass(frozen=True)
-class Match:
-    priority: int
-    amount: Decimal
-    body: str
-    keys: tuple[str, ...]
-
-
-def payment_label(point: PricePoint) -> str:
-    if point.method != "installments":
-        return METHOD_LABELS[point.method]
-    interest = {
-        "free": "sem juros",
-        "charged": "com juros",
-    }.get(point.interest, "juros não informados")
-    return (
-        f"cartão em {point.installments}× ({interest})"
-        if point.installments
-        else f"cartão parcelado ({interest})"
-    )
-
-
-def match_offer(message: Message, kind: str) -> Match | None:
-    if OFFER_FILTER(message, kind):
-        profile = PROFILE
-    elif PHONE_OFFER_FILTER(message, kind):
-        profile = PHONE_PROFILE
-    else:
-        return None
-    post = build_post(message, profile)
-    model = post.cls.model
-    if not post.cls.usable or model is None:
-        return None
-    is_phone = profile is PHONE_PROFILE
-    if is_phone and not post.url:
-        return None
-    ceiling = PHONE_CEILINGS[model] if is_phone else CEILING
-    _assign_method_prices(post, (Decimal("2500"), Decimal("15000")) if is_phone else None)
-    eligible = [
-        point
-        for method, point in post.method_prices.items()
-        if method != "lowest_upfront" and point.amount <= ceiling
-    ]
-    if not eligible:
-        return None
-
-    card = [point for point in eligible if point.method in CARD_METHODS]
-    best = min(eligible if is_phone else card or eligible, key=lambda point: point.amount)
-    label = payment_label(best)
-    if best.method == "pix" and all(point.method == "pix" for point in eligible):
-        label = "só Pix dentro do teto"
-    title = profile.labels[model]
-    lines = [f"{title} · {brl(best.amount)} · {label}"]
-    alternates = [
-        f"{brl(point.amount)} no {payment_label(point)}"
-        for point in eligible
-        if point.method in {"pix", "boleto"} and point is not best
-    ]
-    if alternates:
-        lines.append(" · ".join(alternates))
-    if post.terms.coupons:
-        lines.append("Cupom " + ", ".join(post.terms.coupons))
-    if is_phone:
-        if post.store:
-            lines.append(f"Loja: {post.store}")
-        lines.append("Preço anunciado no Telegram. Confira lacre, estoque e vendedor na loja.")
-        lines.append(f"Frete: até {brl(ceiling - best.amount)} cabe no teto.")
-    if post.url:
-        lines.append(post.url)
-    if message.link:
-        lines.append(message.link)
-    keys = tuple(
-        repr((model, key)) for key in _strong_keys(post) if key[0] != "post" or message.forward_ref
-    )
-    return Match(0 if best.method in CARD_METHODS else 1, best.amount, "\n".join(lines), keys)
-
-
-def summaries(matches: Iterable[Match]) -> Iterator[str]:
-    body = HEADER
-    for match in sorted(matches, key=lambda match: (match.priority, match.amount)):
-        # Count UTF-16 units conservatively and leave room below the API's 4096 limit.
-        block = "\n".join(
-            line for line in match.body.splitlines() if len(line.encode("utf-16-le")) <= 1200
-        )
-        if len(f"{body}\n\n{block}".encode("utf-16-le")) > 8000:
-            yield body
-            body = HEADER
-        body = f"{body}\n\n{block}"
-    if body != HEADER:
-        yield body
 
 
 def promo_shipping(text: str) -> int | None:
@@ -374,38 +169,8 @@ def _terms_or_alias_profile(label: str, raw_aliases: list[str] | None = None) ->
 
 
 def profile_for_alert(alert: promo_menu.Alert) -> Profile:
-    cfg = alert.filter_config()
-    if cfg["mode"] == "broad":
-        return _terms_or_alias_profile(alert.label, cfg.get("aliases"))
-    if alert.product in PROFILE.targets:
-        return PROFILE
-    if alert.product in PHONE_LABELS:
-        return Profile(
-            "phone",
-            tuple(PHONE_LABELS),
-            PHONE_LABELS,
-            (),
-            lambda text, c=cfg: classify_phone(
-                text,
-                allow_paid_shipping=True,
-                require_sealed=bool(c["require_sealed"]),
-                block_used=bool(c["block_used"]),
-                block_restrictions=bool(c["block_restrictions"]),
-            ),
-        )
-    if alert.product in RAM_LABELS:
-        return Profile(
-            "ram",
-            tuple(RAM_LABELS),
-            RAM_LABELS,
-            (),
-            lambda text, c=cfg: classify_ram_ddr5_16gb(
-                text,
-                block_used=bool(c["block_used"]),
-            ),
-            (Decimal("250"), Decimal("5000")),
-        )
-    return _terms_or_alias_profile(alert.label, cfg.get("aliases"))
+    """Every alert is a user rule: its words (and aliases) plus the stored filters."""
+    return _terms_or_alias_profile(alert.label, alert.filter_config().get("aliases"))
 
 
 def _extract_promo_payments(
@@ -516,7 +281,7 @@ def promo_matches(
         return
     for alert, profile in targets:
         cfg = alert.filter_config()
-        if cfg["block_used"] and PHONE_CONDITION.search(plain):
+        if cfg["block_used"] and USED_CONDITION.search(plain):
             continue
         if cfg["include"] and not Query(terms=cfg["include"]).matches(message.text):
             continue
@@ -529,9 +294,7 @@ def promo_matches(
             continue
         if cfg["require_url"] and not post.url:
             continue
-        is_phone = alert.product in PHONE_LABELS and cfg["mode"] == "smart"
-        plausible = (Decimal("2500"), Decimal("15000")) if is_phone else profile.plausible
-        payments = _extract_promo_payments(post, plausible)
+        payments = _extract_promo_payments(post, profile.plausible)
         if not payments:
             continue
         best = payments[0]
@@ -573,21 +336,10 @@ def promo_matches(
         )
 
 
-async def scan(
-    client: Any,
-    db: sqlite3.Connection,
-    chats: Sequence[str],
-    *,
-    promo: bool = False,
-) -> None:
-    matches = []
+async def scan(client: Any, db: sqlite3.Connection, chats: Sequence[str]) -> None:
+    """Read new posts in each chat once and queue the offers that match the user's alerts."""
     processed = set()
-    targets = []
-    if promo:
-        for alert in promo_menu.alerts(db, active_only=True):
-            targets.append((alert, profile_for_alert(alert)))
-    with db:
-        db.execute("DELETE FROM seen WHERE expires_at <= strftime('%s', 'now')")
+    targets = [(a, profile_for_alert(a)) for a in promo_menu.alerts(db, active_only=True)]
     for chat in chats:
         entity = await client.get_entity(coerce_chat(chat))
         kind = chat_kind(entity)
@@ -599,7 +351,6 @@ async def scan(
         processed.add(chat_key)
         row = db.execute("SELECT last_id FROM cursors WHERE chat = ?", (chat_key,)).fetchone()
         chat_offers: list[promo_delivery.Offer] = []
-        chat_matches: list[Match] = []
         if row is None:
             latest = await client.get_messages(entity, limit=1)
             last_id = latest[0].id if latest else 0
@@ -608,66 +359,12 @@ async def scan(
             async for item in client.iter_messages(entity, min_id=last_id, reverse=True):
                 last_id = max(last_id, item.id)
                 message = to_message(entity, item)
-                if promo:
-                    if message:
-                        chat_offers.extend(promo_matches(message, kind, targets))
-                    continue
-                match = match_offer(message, kind) if message else None
-                if match:
-                    chat_matches.append(match)
+                if message:
+                    chat_offers.extend(promo_matches(message, kind, targets))
         with db:
             for offer in chat_offers:
                 promo_delivery.enqueue(db, offer)
-            for match in chat_matches:
-                duplicate = any(
-                    db.execute("SELECT 1 FROM seen WHERE key = ?", (key,)).fetchone()
-                    for key in match.keys
-                )
-                if not duplicate:
-                    matches.append(match)
-                db.executemany(
-                    "INSERT OR IGNORE INTO seen VALUES (?, strftime('%s', 'now') + 86400)",
-                    ((key,) for key in match.keys),
-                )
             db.execute("INSERT OR REPLACE INTO cursors VALUES (?, ?)", (chat_key, last_id))
-    if matches:
-        with db:
-            db.executemany(
-                "INSERT INTO outbox (body) VALUES (?)", ((body,) for body in summaries(matches))
-            )
-
-
-def send_summary(token: str, chat_id: str, body: str) -> None:
-    payload = json.dumps(
-        {
-            "chat_id": int(chat_id),
-            "text": body,
-            "link_preview_options": {"is_disabled": True},
-        }
-    ).encode()
-    request = Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urlopen(request, timeout=15) as response:
-            success = json.load(response).get("ok")
-    except (OSError, ValueError):
-        success = False
-    if not success:
-        raise LiveConfigError("Telegram bot delivery failed; the summary is still queued")
-
-
-def deliver(db: sqlite3.Connection, token: str, chat_id: str) -> None:
-    while True:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            entry = db.execute("SELECT id, body FROM outbox ORDER BY id LIMIT 1").fetchone()
-            if not entry:
-                return
-            send_summary(token, chat_id, entry[1])
-            db.execute("DELETE FROM outbox WHERE id = ?", (entry[0],))
 
 
 @contextmanager
@@ -684,32 +381,28 @@ def _scan_lock(state: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-async def run(chats: Sequence[str], state: Path, session: Path | None) -> None:
-    promo_token = os.environ.get("TGSEARCH_PROMOBOT_TOKEN", "")
-    token = promo_token or os.environ.get("TGSEARCH_BOT_TOKEN", "")
+def _bot_from_env() -> promo_delivery.Bot:
+    token = os.environ.get("TGSEARCH_PROMOBOT_TOKEN", "")
     chat_id = os.environ.get("TGSEARCH_BOT_CHAT_ID", "")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not re.fullmatch(
         r"[1-9][0-9]*", chat_id
     ):
-        raise LiveConfigError("set a bot token and TGSEARCH_BOT_CHAT_ID (private chat ID)")
+        raise LiveConfigError("set TGSEARCH_PROMOBOT_TOKEN and TGSEARCH_BOT_CHAT_ID")
+    return promo_delivery.Bot(token, int(chat_id))
+
+
+async def run(chats: Sequence[str], state: Path, session: Path | None) -> None:
+    bot = _bot_from_env()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with _scan_lock(state), closing(sqlite3.connect(state, timeout=30)) as db:
         promo_delivery.configure_db(db)
         db.executescript(SCHEMA)
-        bot = None
-        if promo_token:
-            db.executescript(promo_delivery.SCHEMA)
-            promo_menu.init(db)
-            bot = promo_delivery.Bot(token, int(chat_id))
-            promo_delivery.deliver(db, bot)
-        else:
-            deliver(db, token, chat_id)
+        db.executescript(promo_delivery.SCHEMA)
+        promo_menu.init(db)
+        promo_delivery.deliver(db, bot)
         async with open_client(resolve(), session or default_session_path()) as client:
-            await scan(client, db, chats, promo=bot is not None)
-        if bot is not None:
-            promo_delivery.deliver(db, bot)
-        else:
-            deliver(db, token, chat_id)
+            await scan(client, db, chats)
+        promo_delivery.deliver(db, bot)
 
 
 RECONCILE_SECONDS = 600
@@ -863,12 +556,7 @@ async def run_live(chats: Sequence[str], state: Path, session: Path | None) -> N
 
     from . import promo_jobs
 
-    token = os.environ.get("TGSEARCH_PROMOBOT_TOKEN", "")
-    chat_id = os.environ.get("TGSEARCH_BOT_CHAT_ID", "")
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not re.fullmatch(
-        r"[1-9][0-9]*", chat_id
-    ):
-        raise LiveConfigError("set TGSEARCH_PROMOBOT_TOKEN and TGSEARCH_BOT_CHAT_ID")
+    bot = _bot_from_env()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     with _scan_lock(state), closing(sqlite3.connect(state, timeout=30)) as db:
@@ -876,7 +564,6 @@ async def run_live(chats: Sequence[str], state: Path, session: Path | None) -> N
         db.executescript(SCHEMA)
         db.executescript(promo_delivery.SCHEMA)
         promo_jobs.init(db)
-        bot = promo_delivery.Bot(token, int(chat_id))
         promo_delivery.deliver(db, bot)
 
         stop_event = asyncio.Event()

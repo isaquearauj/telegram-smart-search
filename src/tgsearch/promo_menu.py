@@ -18,12 +18,6 @@ from .extract import parse_amount
 from .promo_delivery import Bot, BotError, cents, configure_db, money
 from .textutil import normalize
 
-DEFAULT_ALERTS = (
-    ("rx7600", "RX 7600", 170000),
-    ("rx7600xt", "RX 7600 XT", 170000),
-    ("17e", "iPhone 17e 256 GB", 370000),
-    ("17", "iPhone 17 256 GB", 480000),
-)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS promo_alerts (
     id INTEGER PRIMARY KEY, product TEXT UNIQUE NOT NULL, label TEXT NOT NULL,
@@ -32,27 +26,40 @@ CREATE TABLE IF NOT EXISTS promo_alerts (
 );
 CREATE TABLE IF NOT EXISTS promo_menu (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+# Every alert is a rule the user builds in the bot: nothing about products lives in code.
 DEFAULT_FILTERS = {
-    "mode": "smart",  # "smart" (built-in rules) or "broad" (keywords + ceiling only)
     "block_used": True,
-    "block_restrictions": True,
-    "require_sealed": False,
-    "require_url": True,
+    "require_url": False,
     "min_price": 0,
     "aliases": [],
     "include": [],
     "exclude": [],
 }
 PURE_TEXT_FILTERS = {
-    "mode": "broad",
     "block_used": False,
-    "block_restrictions": False,
-    "require_sealed": False,
     "require_url": False,
     "min_price": 0,
     "aliases": [],
     "include": [],
     "exclude": [],
+}
+WORD_FIELDS = {
+    "include": (
+        "PALAVRAS OBRIGATÓRIAS",
+        "Palavras obrigatórias",
+        "Digite as palavras que o post também precisa ter, separadas por vírgula:",
+    ),
+    "exclude": (
+        "PALAVRAS BLOQUEADAS",
+        "Palavras bloqueadas",
+        "Digite as palavras que descartam o post, separadas por vírgula:",
+    ),
+    "aliases": (
+        "VARIAÇÕES DE BUSCA",
+        "Variações de busca",
+        "Digite outras formas de escrever o produto, separadas por vírgula "
+        "(ex.: <code>tb21px, tb 21px</code>). Um post que casar com qualquer uma também conta:",
+    ),
 }
 CHANNELS_CACHE_SECONDS = 6 * 3600
 MAX_SAVED_SEARCHES = 6
@@ -73,8 +80,6 @@ class Alert:
         cfg["aliases"] = []
         cfg["include"] = []
         cfg["exclude"] = []
-        if self.product not in {"17", "17e"}:
-            cfg["require_url"] = False
         try:
             raw = json.loads(self.filters or "{}")
             if isinstance(raw, dict):
@@ -86,21 +91,13 @@ class Alert:
         return cfg
 
 
-def init(db: sqlite3.Connection, *, seed_defaults: bool | None = None) -> None:
+def init(db: sqlite3.Connection) -> None:
     configure_db(db)
     db.executescript(SCHEMA)
     cols = {row[1] for row in db.execute("PRAGMA table_info(promo_alerts)")}
     if "filters" not in cols:
         with db:
             db.execute("ALTER TABLE promo_alerts ADD COLUMN filters TEXT NOT NULL DEFAULT '{}'")
-    if seed_defaults is None:
-        seed_defaults = os.getenv("TGSEARCH_SEED_DEFAULTS", "").strip() == "1"
-    if seed_defaults:
-        with db:
-            db.executemany(
-                "INSERT OR IGNORE INTO promo_alerts (product, label, ceiling) VALUES (?, ?, ?)",
-                DEFAULT_ALERTS,
-            )
 
 
 def alerts(db: sqlite3.Connection, *, active_only: bool = False) -> list[Alert]:
@@ -186,25 +183,17 @@ def _send_alerts_list(db: sqlite3.Connection, bot: Bot, message_id: int | None) 
 
 def _filter_summary(alert: Alert) -> str:
     cfg = alert.filter_config()
-    mode_label = "Inteligente" if cfg["mode"] == "smart" else "Texto puro / Amplo"
     min_p = int(cfg.get("min_price") or 0)
     inc = escape(", ".join(cfg["include"])) if cfg["include"] else "nenhuma"
     exc = escape(", ".join(cfg["exclude"])) if cfg["exclude"] else "nenhuma"
 
     lines = [
-        f"• <b>Modo:</b> {mode_label}",
         f"• <b>Bloquear usados/vitrine:</b> {'Sim' if cfg['block_used'] else 'Não'}",
     ]
-    if alert.product in {"17", "17e"}:
-        lines.append(
-            f"• <b>Bloquear cashback/troca:</b> {'Sim' if cfg['block_restrictions'] else 'Não'}"
-        )
-        lines.append(f"• <b>Exigir 'lacrado':</b> {'Sim' if cfg['require_sealed'] else 'Não'}")
     lines.append(f"• <b>Exigir link da loja:</b> {'Sim' if cfg['require_url'] else 'Não'}")
     lines.append(f"• <b>Preço mínimo:</b> {money(min_p) if min_p > 0 else 'desativado'}")
     als = escape(", ".join(cfg["aliases"])) if cfg["aliases"] else "nenhuma"
-    if cfg["aliases"]:
-        lines.append(f"• <b>Variações de busca:</b> {als}")
+    lines.append(f"• <b>Variações de busca:</b> {als}")
     lines.append(f"• <b>Obrigatórias:</b> {inc}")
     lines.append(f"• <b>Bloqueadas:</b> {exc}")
     return (
@@ -220,21 +209,8 @@ def filter_menu(bot: Bot, alert: Alert, message_id: int | None, status: str = ""
     if status:
         text = f"✅ <b>{escape(status)}</b>\n\n{text}"
     rows = []
-    if alert.product in {"rx7600", "rx7600xt", "17", "17e", "ddr5_16gb"}:
-        next_mode = "broad" if cfg["mode"] == "smart" else "smart"
-        mode_btn = "⚙️ Modo: Inteligente ⇄" if cfg["mode"] == "smart" else "⚙️ Modo: Amplo ⇄"
-        rows.append(((mode_btn, f"flt:{alert.id}:mode:{next_mode}"),))
     used_btn = f"{'✅' if cfg['block_used'] else '❌'} Bloquear usados/vitrine"
     rows.append(((used_btn, f"flt:{alert.id}:block_used:{int(not cfg['block_used'])}"),))
-    if alert.product in {"17", "17e"}:
-        rest_btn = f"{'✅' if cfg['block_restrictions'] else '❌'} Bloquear cashback/troca"
-        rows.append(
-            ((rest_btn, f"flt:{alert.id}:block_restrictions:{int(not cfg['block_restrictions'])}"),)
-        )
-        seal_btn = f"{'✅' if cfg['require_sealed'] else '❌'} Exigir 'lacrado'"
-        rows.append(
-            ((seal_btn, f"flt:{alert.id}:require_sealed:{int(not cfg['require_sealed'])}"),)
-        )
     url_btn = f"{'✅' if cfg['require_url'] else '❌'} Exigir link da loja"
     rows.append(((url_btn, f"flt:{alert.id}:require_url:{int(not cfg['require_url'])}"),))
     rows.append(
@@ -245,10 +221,11 @@ def filter_menu(bot: Bot, alert: Alert, message_id: int | None, status: str = ""
     )
     rows.append(
         (
+            ("🔤 Variações de busca", f"flt_words:{alert.id}:aliases"),
             ("💰 Preço mínimo", f"flt_min:{alert.id}"),
-            ("🤖 Sugerir com IA", f"flt_ai:{alert.id}"),
         )
     )
+    rows.append((("🤖 Sugerir com IA", f"flt_ai:{alert.id}"),))
     rows.append(
         (
             ("🔄 Restaurar padrão", f"flt_reset:{alert.id}"),
@@ -262,8 +239,10 @@ def details(bot: Bot, alert: Alert, message_id: int | None, status: str = "") ->
     state = "Pausado" if alert.paused else "Ativo"
     icon = "⏸" if alert.paused else "✅"
     cfg = alert.filter_config()
-    mode_tag = "Inteligente" if cfg["mode"] == "smart" else "Texto puro"
-    extras: list[str] = [mode_tag]
+    extras: list[str] = []
+    if cfg["include"]:
+        n = len(cfg["include"])
+        extras.append(f"{n} obrigatória{'s' if n != 1 else ''}")
     if cfg["exclude"]:
         n = len(cfg["exclude"])
         extras.append(f"{n} bloqueio{'s' if n != 1 else ''}")
@@ -275,7 +254,7 @@ def details(bot: Bot, alert: Alert, message_id: int | None, status: str = "") ->
         f"📦 <b>Produto:</b> {escape(alert.label)}\n"
         f"🎯 <b>Teto:</b> {money(alert.ceiling)}\n"
         f"{icon} <b>Status:</b> {state}\n"
-        f"⚙️ <b>Filtro:</b> {' · '.join(extras)}"
+        f"⚙️ <b>Filtro:</b> {' · '.join(extras) or 'só palavras e teto'}"
     )
     if status:
         text = f"✅ <b>{escape(status)}</b>\n\n{text}"
@@ -1120,7 +1099,7 @@ def handle(
         updated = next(a for a in alerts(db) if a.id == alert.id)
         status = "Preço mínimo desativado." if new_min == 0 else "Preço mínimo atualizado."
         filter_menu(bot, updated, None, status)
-    elif match := re.fullmatch(r"flt_words:(\d+):(include|exclude)", step):
+    elif match := re.fullmatch(r"flt_words:(\d+):(include|exclude|aliases)", step):
         alert_id = int(match.group(1))
         field = match.group(2)
         alert = next((a for a in alerts(db) if a.id == alert_id), None)
@@ -1137,8 +1116,7 @@ def handle(
         cfg[field] = words
         save_filters(db, alert.id, cfg)
         updated = next(a for a in alerts(db) if a.id == alert.id)
-        label = "Palavras obrigatórias" if field == "include" else "Palavras bloqueadas"
-        filter_menu(bot, updated, None, f"{label} atualizadas.")
+        filter_menu(bot, updated, None, f"{WORD_FIELDS[field][1]} atualizadas.")
     else:
         _send_home(bot)
 
@@ -1282,14 +1260,14 @@ def handle_action(
             save_filters(db, alert.id, {})
             updated = next(a for a in alerts(db) if a.id == alert.id)
             filter_menu(bot, updated, message_id, "Filtros restaurados para o padrão.")
-    elif match := re.fullmatch(r"flt:(\d+):([a-z_]+):(smart|broad|[01])", action):
+    elif match := re.fullmatch(r"flt:(\d+):(block_used|require_url):([01])", action):
         alert_id, field, raw_val = int(match.group(1)), match.group(2), match.group(3)
         alert = next((a for a in alerts(db) if a.id == alert_id), None)
-        if alert is None or field not in DEFAULT_FILTERS:
+        if alert is None:
             return
         put(db, "step", "")
         cfg = alert.filter_config()
-        cfg[field] = raw_val if field == "mode" else bool(int(raw_val))
+        cfg[field] = bool(int(raw_val))
         save_filters(db, alert.id, cfg)
         updated = next(a for a in alerts(db) if a.id == alert.id)
         filter_menu(bot, updated, message_id, "Filtro atualizado.")
@@ -1312,13 +1290,13 @@ def handle_action(
             reply_markup=keyboard((("↩️ Voltar", f"filters:{alert.id}"),)),
             **HTML_OPTS,
         )
-    elif match := re.fullmatch(r"flt_words:(\d+):(include|exclude)", action):
+    elif match := re.fullmatch(r"flt_words:(\d+):(include|exclude|aliases)", action):
         alert_id, field = int(match.group(1)), match.group(2)
         alert = next((a for a in alerts(db) if a.id == alert_id), None)
         if alert is None:
             return
         put(db, "step", f"flt_words:{alert.id}:{field}")
-        title = "PALAVRAS OBRIGATÓRIAS" if field == "include" else "PALAVRAS BLOQUEADAS"
+        title = WORD_FIELDS[field][0]
         cur = alert.filter_config()[field]
         cur_txt = escape(", ".join(cur)) if cur else "nenhuma"
         bot.message(
@@ -1326,7 +1304,7 @@ def handle_action(
                 f"<b>{title}</b>\n\n"
                 f"📦 <b>Produto:</b> {escape(alert.label)}\n"
                 f"📋 <b>Atuais:</b> {cur_txt}\n\n"
-                "Digite as palavras separadas por vírgula:\n"
+                f"{WORD_FIELDS[field][2]}\n"
                 "<i>Envie 'limpar' para remover todas.</i>"
             ),
             message_id=message_id,

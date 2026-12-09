@@ -312,9 +312,9 @@ def _build_review_prompt(
     return (
         "Você é um auditor especialista de um monitor brasileiro de ofertas no Telegram.\n"
         "Revise o alerta abaixo com base nos posts REAIS dos canais do usuário e no mercado BR:\n\n"
-        f'Nome do alerta: "{label}" (tipo interno: {product_key})\n'
+        f'Nome do alerta: "{label}"\n'
         f"Teto atual: {ceiling_str}\n"
-        f"Modo: {cfg.get('mode', 'smart')} | block_used: {cfg.get('block_used', True)} | "
+        f"block_used: {cfg.get('block_used', True)} | "
         f"require_url: {cfg.get('require_url', False)}\n"
         f"Preço mínimo atual: {brl(Decimal(min_p) / 100) if min_p else 'desativado'}\n"
         f"Aliases atuais: {cfg.get('aliases') or []}\n"
