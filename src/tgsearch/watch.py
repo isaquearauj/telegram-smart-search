@@ -28,10 +28,9 @@ from . import promo_delivery, promo_menu
 from .analysis import Post, _assign_method_prices, build_post
 from .credentials import LiveConfigError, resolve
 from .extract import parse_amount
-from .gpu import Classification
 from .models import Message
 from .payment import PricePoint
-from .profiles import Profile, offer_filter, terms_profile
+from .profiles import Classification, Profile, offer_filter, terms_profile
 from .report_html import brl
 from .search import Query
 from .sources.live import chat_kind, coerce_chat, default_session_path, open_client, to_message
