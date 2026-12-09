@@ -35,7 +35,9 @@ VPS, with their own Telegram account and their own bot.
 - **PromoBot**, a personal alert bot:
   - New posts are matched against your alerts as they arrive, with 1–3 s of delay.
   - You manage alerts from a menu inside your private chat with the bot: product, price
-    ceiling, blocked and required words, minimum price, pause and resume.
+    ceiling, blocked and required words, search variations, minimum price, pause and resume.
+  - **Your rules, not the code's.** There are no built-in products: every alert is a rule
+    you create in the bot, saved in your own state file, never in the repository.
   - Each offer arrives as one message, edited instead of re-sent when the same offer is
     reposted. A price drop, restock or new store sends a new message.
   - You can ask for the offers of the last 24 hours, 7 days, month or 6 months, and list the
@@ -162,7 +164,7 @@ per line, as a `@username` or a numeric ID.
 
 To get started, copy the ready-to-copy block at the end of
 [docs/CHANNELS.md](docs/CHANNELS.md), the curated list of Brazilian deal channels the
-reference instance watches. Join each chat before you add it. The format is described in
+author's instance watches. Join each chat before you add it. The format is described in
 [deploy/sources.example](deploy/sources.example).
 
 ### Try it on your PC
@@ -207,8 +209,8 @@ Then refine it under **Filtros**:
 - **Obrigatórias**: words a post must also contain.
 - **Preço mínimo**: rejects posts below a price, which keeps accessories out.
 - **Bloquear usados/vitrine** (on by default) and **Exigir link da loja**.
-- **Variações de busca**: alternative spellings that also match (`tb21px`, `tb 21px`). Only
-  the AI suggestions add them.
+- **Variações de busca**: alternative spellings that also match (`tb21px`, `tb 21px`). Type
+  them yourself, or accept them from the AI suggestions.
 
 **Notifications.** One message per offer, with the product, store, seller when stated,
 price, payment method, installments and interest, coupon, confirmed freight, an **Abrir
@@ -220,9 +222,10 @@ oferta** button and links to the source posts. Repeated posts don't spam you:
 - A different store or coupon, a freight change, a restock, or a price drop of at least
   **R$ 10** sends a new message.
 
-The reference instance also has built-in rule sets for the RX 7600 and RX 7600 XT, the
-iPhone 17 and 17e with 256 GB, and 1×16 GB DDR5 desktop RAM. `TGSEARCH_SEED_DEFAULTS=1` creates
-the first four as alerts on startup. Alerts you create in the menu use the word rules above.
+**Every rule is yours.** The code ships no product presets and no default alerts: a fresh
+install starts with an empty list, and each person builds their own alerts in the bot. They
+live only in the state file (`watch.sqlite3`), so they never end up in the repository and
+survive updates. Back the file up to keep them (see [Deploy on a VPS](#deploy-on-a-vps)).
 
 ### AI review (optional)
 
@@ -336,8 +339,6 @@ Environment variables:
 | `NTFY_URL` | same | ntfy server base URL, such as `https://ntfy.sh`. |
 | `TGSEARCH_NTFY_TOPIC` | same | ntfy topic. `NTFY_TOPIC` is read when this is unset. |
 | `TGSEARCH_NTFY_PRIORITY` | same | `min`, `low`, `default`, `high`, `urgent` or `1`–`5`. Default `urgent`. |
-| `TGSEARCH_SEED_DEFAULTS` | `promo-menu`, `watch-live`, `watch` | `1` creates the reference instance's four alerts (RX 7600 and RX 7600 XT up to R$ 1,700; iPhone 17e 256 GB up to R$ 3,700; iPhone 17 256 GB up to R$ 4,800). |
-| `TGSEARCH_BOT_TOKEN` | `watch` | Legacy: with no `TGSEARCH_PROMOBOT_TOKEN`, `watch` sends one fixed digest per run to this bot (RX 7600 and RX 7600 XT up to R$ 1,700; iPhone 17e and 17 256 GB up to R$ 3,700 and R$ 4,800). New installs don't need it. |
 
 Files:
 
@@ -508,7 +509,7 @@ The live commands use your own account; `export` works offline:
 | Mode | Source | Network | Extra deps |
 |------|--------|---------|-----------|
 | `export` | Telegram Desktop "Export chat history" JSON (`result.json`) | none | none |
-| `live`, `chats`, `fetch`, `scan`, `gpu-fetch` | Your own account through Telethon (MTProto) | Telegram only | `telethon` |
+| `live`, `chats`, `fetch`, `scan` | Your own account through Telethon (MTProto) | Telegram only | `telethon` |
 | `promo-menu`, `watch-live`, `watch` | Your account and your bot | Telegram, plus the optional AI command and ntfy | `telethon` |
 
 ### Offline, from an export
@@ -558,8 +559,8 @@ separately and merges the results by message id. `--limit` applies per chat and 
 ```bash
 tgsearch chats                          # every broadcast channel you belong to
 tgsearch chats --include-groups         # also supergroups and groups
-tgsearch chats 7600 RTX5050 --days 30   # chats with hits, via Telegram's global search
-tgsearch fetch 7600 5050 --discover --days 30 --archive ~/gpu.jsonl
+tgsearch chats "air fryer" --days 30    # chats with hits, via Telegram's global search
+tgsearch fetch "air fryer" --discover --days 30 --archive ~/airfryer.jsonl
 ```
 
 `chats` prints one tab-separated line per chat: ID, kind, `@username` and title. IDs are
@@ -590,11 +591,11 @@ only counted. Supergroups are included because many deal feeds are supergroups;
 `report` reads one or more archives (`-a`, repeatable; overlapping archives are merged by
 chat and message id). `--min-price` / `--max-price` set the plausible band, so accessories
 and typos stay out of the statistics. It writes to
-`$XDG_DATA_HOME/tgsearch/reports/<profile>-<time>/` (or `--out`), all files `0600`:
+`$XDG_DATA_HOME/tgsearch/reports/terms-<time>/` (or `--out`), all files `0600`:
 
 | File | Contents |
 |------|----------|
-| `report.html` | Self-contained page (no scripts, no network): key prices, daily-low chart, cheapest distinct deals, weekday / time-of-month / promotion-date / coupon / store / brand tables |
+| `report.html` | Self-contained page (no scripts, no network): key prices, daily-low chart, cheapest distinct deals, weekday / time-of-month / promotion-date / coupon / store tables |
 | `summary.md` | Mean, median, min and max per target and payment method; per-store table; exclusion counts |
 | `summary.json` | All of the above plus the trend data, machine-readable |
 | `posts.csv` | One row per post: status (`included`, `duplicate`, `excluded`), reason, the original it duplicates and how many hours later, probable-repost group, store, the price used for each method, coupons |
@@ -611,25 +612,11 @@ calendar days (America/Sao_Paulo):
 - **Price thresholds:** for each R$ 50 step, on how many days a post reached it and the
   longest stretch without one, which is how long you might wait.
 - **Coupons:** price stated as needing the coupon, coupon code mentioned, or no coupon.
-- **Stores and brands.**
+- **Stores.**
 
 Deal channels post when a price looks good, so a quiet day means no post, not a high price.
 
-### GPU profile (RX 7600 and RTX 5050)
-
-```bash
-tgsearch gpu-fetch --days 30                         # or --model rx7600 --days 90
-tgsearch gpu-report ~/.local/share/tgsearch/archives/gpu-*.jsonl --days 30
-```
-
-`gpu-fetch` and `gpu-report` are `scan` and `report` with the GPU profile
-(`--profile gpu`). The profile searches for `7600`, `RX7600`, `5050` and `RTX5050`, keeps
-amounts between R$ 700 and R$ 6,000, names the card maker, and applies strict product rules.
-`RX 7600 XT` is a different card and is not counted as an RX 7600 (target it with
-`--model rx7600xt`). `Ryzen 5 7600` is a CPU and is ignored. Posts for notebooks, complete PCs
-and CPU/motherboard combos are excluded (`category_laptop`, `category_prebuilt`,
-`category_bundle`), as are posts that name another GPU (`other_gpu_named`: list posts and
-comparisons) and posts with no recognisable card wording (`category_unknown`).
+### How amounts are read in a study
 
 **Payment methods.** Each amount is labelled from its own line:
 
@@ -652,9 +639,8 @@ at that amount (`price_with_terms`).
 Amounts after `cupom de`, `off`, `desconto`, `cashback` or `frete` are discounts, not prices.
 `com cupom: R$ X` is a price that needs the coupon and is flagged `coupon_applied`. A post with
 two different amounts for the same method is left out for that method (`conflicting_amounts`),
-and amounts outside R$ 700–6,000 are left out (`implausible_amount`). Nothing is guessed
-silently: every rule leaves its mark in the CSVs. These rules apply to every study, not
-only GPUs.
+and amounts outside the `--min-price` / `--max-price` band are left out
+(`implausible_amount`). Nothing is guessed silently: every rule leaves its mark in the CSVs.
 
 **Duplicates.** Two strengths, so that distinct offers are never merged:
 
@@ -710,7 +696,7 @@ Every live command also takes `--session PATH`.
 
 Amounts use a dot as the decimal separator (`2799.00`). Cells that begin with `= + - @` get a
 leading `'` so spreadsheets won't run them as formulas, since message text comes from strangers.
-The GPU report CSVs follow the same rules.
+The study CSVs follow the same rules.
 
 ### How prices are classified
 
@@ -796,8 +782,7 @@ src/tgsearch/
   textutil.py        normalisation, URL canonicalisation
   credentials.py     API ID / hash: environment, then the 0600 file written by `auth`
   archive.py         local JSON Lines archive of fetched messages (0600)
-  profiles.py        study profiles (any terms, or gpu) and the pre-storage offer filter
-  gpu.py             GPU model matching, card vs laptop / PC, card makers
+  profiles.py        study profiles from the user's terms and the pre-storage offer filter
   payment.py         prices per payment method, installments, interest, coupons
   analysis.py        studies: duplicates, probable reposts, statistics, best deals, report files
   trends.py          daily lows, weekdays, time of month, promotion dates, thresholds
@@ -822,8 +807,8 @@ docs/CHANNELS.md     curated deal channels for a sources file
   detection falls back to store names in the text.
 - Most deal posts quote one price with no payment method (`💵 R$ 1.799`). Those stay
   `unspecified` rather than being assumed to be Pix.
-- Telegram's search is word-based: `RX7600` and `RX 7600` are different queries, so both are
-  sent. A spelling no query covers (say `R X 7600`) is missed.
+- Telegram's search is word-based: `RX7600` and `RX 7600` are different queries. Add the
+  spellings you care about with `--query` (studies) or **Variações de busca** (alerts).
 - Probable-repost grouping needs a store, so posts with unidentified stores are never grouped.
 - How far back you can go depends on the chats: broadcast channels expose their full history,
   but some groups hide messages from before you joined. Posting volume also changes over time,
